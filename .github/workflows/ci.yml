@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Rust components
+        run: rustup component add rustfmt clippy
+
+      - name: Format & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Test & Build cdylib
+        run: |
+          cargo test --verbose
+          cargo build --release
+
+      - name: Run Python C-ABI demo (Unix)
+        if: runner.os != 'Windows'
+        run: python3 examples/drawing_guard_demo.py
+
+      - name: Run Python C-ABI demo (Windows)
+        if: runner.os == 'Windows'
+        run: python examples/drawing_guard_demo.py
