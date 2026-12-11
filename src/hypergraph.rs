@@ -126,6 +126,21 @@ impl AxiomHyperGraphL2 {
         self.edge_count
     }
 
+    pub fn lookup_axiom_by_id(&self, axiom_id: u32) -> Option<HyperGraphAxiomNode> {
+        let mut idx = 0usize;
+        while idx < HYPERGRAPH_L2_CAPACITY {
+            match self.nodes[idx] {
+                Some(node) => match node.axiom_id == axiom_id {
+                    true => return Some(node),
+                    false => {}
+                },
+                None => {}
+            }
+            idx += 1;
+        }
+        None
+    }
+
     pub fn upsert_axiom(
         &mut self,
         key_slice: &[u8],

@@ -1,6 +1,7 @@
 /target/
 Cargo.lock
 garry_workspace/
+SHA256SUMS.txt
 __pycache__/
 *.py[cod]
 .DS_Store

@@ -1,4 +1,5 @@
 //! Deterministic FSM, bounded interval SMT solver, and checkpoint serializer.
+#![deny(unsafe_code)]
 
 pub mod crc;
 pub mod ephemeral;
@@ -7,6 +8,7 @@ pub mod hypergraph;
 pub mod metering;
 pub mod plan;
 pub mod prng;
+pub mod proof;
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -138,6 +140,21 @@ impl DeterministicSmtProver {
         }
     }
 
+    pub fn lookup_var_index(&self, var_hash: u32) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.domain_count {
+            match self.domains[i] {
+                Some(dom) => match dom.var_hash == var_hash {
+                    true => return Some(i),
+                    false => {}
+                },
+                None => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub fn add_precondition(&mut self, constraint: SmtConstraint) -> bool {
         let _ = self.ensure_variable(constraint.lhs_var_hash);
         match constraint.rhs_var_hash {
@@ -157,6 +174,22 @@ impl DeterministicSmtProver {
         }
     }
 
+    fn normalize_domain(mut dom: SmtDomainInterval) -> SmtDomainInterval {
+        match dom.min_val > 0 || dom.max_val < 0 {
+            true => dom.excludes_zero = true,
+            false => {}
+        }
+        match dom.excludes_zero && dom.min_val == 0 {
+            true => dom.min_val = 1,
+            false => {}
+        }
+        match dom.excludes_zero && dom.max_val == 0 {
+            true => dom.max_val = -1,
+            false => {}
+        }
+        dom
+    }
+
     pub fn propagate_bounds(&mut self) -> bool {
         let mut step = 0usize;
         while step < MAX_SMT_PROPAGATION_STEPS {
@@ -166,62 +199,54 @@ impl DeterministicSmtProver {
 
             while c_idx < self.constraint_count {
                 match self.constraints[c_idx] {
-                    Some(c) => {
-                        let rhs_bound = match c.rhs_var_hash {
-                            Some(rhs_h) => self.lookup_domain_min(rhs_h).unwrap_or(c.rhs_constant),
-                            None => c.rhs_constant,
-                        };
-
-                        match self.ensure_variable(c.lhs_var_hash) {
+                    Some(c) => match c.rhs_var_hash {
+                        None => match self.ensure_variable(c.lhs_var_hash) {
                             Some(slot) => match self.domains[slot] {
                                 Some(mut dom) => {
                                     let prev = dom;
+                                    let k = c.rhs_constant;
                                     match c.op {
-                                        SmtRelationOp::GreaterThan => {
-                                            let target_min = rhs_bound.saturating_add(1);
-                                            dom.min_val = dom.min_val.max(target_min);
-                                            match rhs_bound >= 0 {
-                                                true => dom.excludes_zero = true,
-                                                false => {}
-                                            }
-                                        }
+                                        SmtRelationOp::GreaterThan => match k.checked_add(1) {
+                                            Some(b) => dom.min_val = dom.min_val.max(b),
+                                            None => return false,
+                                        },
                                         SmtRelationOp::GreaterOrEqual => {
-                                            dom.min_val = dom.min_val.max(rhs_bound);
-                                            match rhs_bound > 0 {
-                                                true => dom.excludes_zero = true,
-                                                false => {}
-                                            }
+                                            dom.min_val = dom.min_val.max(k);
                                         }
-                                        SmtRelationOp::LessThan => {
-                                            let target_max = rhs_bound.saturating_sub(1);
-                                            dom.max_val = dom.max_val.min(target_max);
-                                        }
+                                        SmtRelationOp::LessThan => match k.checked_sub(1) {
+                                            Some(b) => dom.max_val = dom.max_val.min(b),
+                                            None => return false,
+                                        },
                                         SmtRelationOp::LessOrEqual => {
-                                            dom.max_val = dom.max_val.min(rhs_bound);
+                                            dom.max_val = dom.max_val.min(k);
                                         }
                                         SmtRelationOp::Equal => {
-                                            dom.min_val = dom.min_val.max(rhs_bound);
-                                            dom.max_val = dom.max_val.min(rhs_bound);
-                                            match rhs_bound != 0 {
+                                            dom.min_val = dom.min_val.max(k);
+                                            dom.max_val = dom.max_val.min(k);
+                                        }
+                                        SmtRelationOp::NotEqual => {
+                                            match k == 0 {
                                                 true => dom.excludes_zero = true,
                                                 false => {}
                                             }
-                                        }
-                                        SmtRelationOp::NotEqual => match rhs_bound {
-                                            0 => {
-                                                dom.excludes_zero = true;
-                                                match dom.min_val == 0 {
-                                                    true => dom.min_val = 1,
-                                                    false => {}
-                                                }
-                                            }
-                                            val => match dom.min_val == val && dom.max_val == val {
-                                                true => dom.min_val = val.saturating_add(1),
+                                            match dom.min_val == k {
+                                                true => match k.checked_add(1) {
+                                                    Some(b) => dom.min_val = b,
+                                                    None => return false,
+                                                },
                                                 false => {}
-                                            },
-                                        },
+                                            }
+                                            match dom.max_val == k {
+                                                true => match k.checked_sub(1) {
+                                                    Some(b) => dom.max_val = b,
+                                                    None => return false,
+                                                },
+                                                false => {}
+                                            }
+                                        }
                                     }
 
+                                    dom = Self::normalize_domain(dom);
                                     self.domains[slot] = Some(dom);
                                     match dom.is_contradictory() {
                                         true => return false,
@@ -235,8 +260,236 @@ impl DeterministicSmtProver {
                                 None => {}
                             },
                             None => {}
+                        },
+                        Some(rhs_h) => {
+                            let l_opt = self.ensure_variable(c.lhs_var_hash);
+                            let r_opt = self.ensure_variable(rhs_h);
+                            match (l_opt, r_opt) {
+                                (Some(l_slot), Some(r_slot)) => match l_slot == r_slot {
+                                    true => {
+                                        let self_ok = match c.op {
+                                            SmtRelationOp::GreaterThan => 0 > c.rhs_constant,
+                                            SmtRelationOp::GreaterOrEqual => 0 >= c.rhs_constant,
+                                            SmtRelationOp::LessThan => 0 < c.rhs_constant,
+                                            SmtRelationOp::LessOrEqual => 0 <= c.rhs_constant,
+                                            SmtRelationOp::Equal => 0 == c.rhs_constant,
+                                            SmtRelationOp::NotEqual => 0 != c.rhs_constant,
+                                        };
+                                        match self_ok {
+                                            false => return false,
+                                            true => {}
+                                        }
+                                    }
+                                    false => match (self.domains[l_slot], self.domains[r_slot]) {
+                                        (Some(mut l_dom), Some(mut r_dom)) => {
+                                            let prev_l = l_dom;
+                                            let prev_r = r_dom;
+                                            let k = c.rhs_constant;
+
+                                            match c.op {
+                                                SmtRelationOp::GreaterThan => {
+                                                    match r_dom
+                                                        .min_val
+                                                        .checked_add(k)
+                                                        .and_then(|v| v.checked_add(1))
+                                                    {
+                                                        Some(b) => {
+                                                            l_dom.min_val = l_dom.min_val.max(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match l_dom
+                                                        .max_val
+                                                        .checked_sub(k)
+                                                        .and_then(|v| v.checked_sub(1))
+                                                    {
+                                                        Some(b) => {
+                                                            r_dom.max_val = r_dom.max_val.min(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                SmtRelationOp::GreaterOrEqual => {
+                                                    match r_dom.min_val.checked_add(k) {
+                                                        Some(b) => {
+                                                            l_dom.min_val = l_dom.min_val.max(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match l_dom.max_val.checked_sub(k) {
+                                                        Some(b) => {
+                                                            r_dom.max_val = r_dom.max_val.min(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                SmtRelationOp::LessThan => {
+                                                    match r_dom
+                                                        .max_val
+                                                        .checked_add(k)
+                                                        .and_then(|v| v.checked_sub(1))
+                                                    {
+                                                        Some(b) => {
+                                                            l_dom.max_val = l_dom.max_val.min(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match l_dom
+                                                        .min_val
+                                                        .checked_sub(k)
+                                                        .and_then(|v| v.checked_add(1))
+                                                    {
+                                                        Some(b) => {
+                                                            r_dom.min_val = r_dom.min_val.max(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                SmtRelationOp::LessOrEqual => {
+                                                    match r_dom.max_val.checked_add(k) {
+                                                        Some(b) => {
+                                                            l_dom.max_val = l_dom.max_val.min(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match l_dom.min_val.checked_sub(k) {
+                                                        Some(b) => {
+                                                            r_dom.min_val = r_dom.min_val.max(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                SmtRelationOp::Equal => {
+                                                    match r_dom.min_val.checked_add(k) {
+                                                        Some(b) => {
+                                                            l_dom.min_val = l_dom.min_val.max(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match r_dom.max_val.checked_add(k) {
+                                                        Some(b) => {
+                                                            l_dom.max_val = l_dom.max_val.min(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match l_dom.min_val.checked_sub(k) {
+                                                        Some(b) => {
+                                                            r_dom.min_val = r_dom.min_val.max(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match l_dom.max_val.checked_sub(k) {
+                                                        Some(b) => {
+                                                            r_dom.max_val = r_dom.max_val.min(b)
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                SmtRelationOp::NotEqual => {
+                                                    match r_dom.min_val == r_dom.max_val {
+                                                        true => {
+                                                            match r_dom.min_val.checked_add(k) {
+                                                                Some(val) => {
+                                                                    match val == 0 {
+                                                                        true => {
+                                                                            l_dom.excludes_zero =
+                                                                                true
+                                                                        }
+                                                                        false => {}
+                                                                    }
+                                                                    match l_dom.min_val == val {
+                                                                        true => match val
+                                                                            .checked_add(1)
+                                                                        {
+                                                                            Some(b) => {
+                                                                                l_dom.min_val = b
+                                                                            }
+                                                                            None => return false,
+                                                                        },
+                                                                        false => {}
+                                                                    }
+                                                                    match l_dom.max_val == val {
+                                                                        true => match val
+                                                                            .checked_sub(1)
+                                                                        {
+                                                                            Some(b) => {
+                                                                                l_dom.max_val = b
+                                                                            }
+                                                                            None => return false,
+                                                                        },
+                                                                        false => {}
+                                                                    }
+                                                                }
+                                                                None => {}
+                                                            }
+                                                        }
+                                                        false => {}
+                                                    }
+                                                    match l_dom.min_val == l_dom.max_val {
+                                                        true => {
+                                                            match l_dom.min_val.checked_sub(k) {
+                                                                Some(val) => {
+                                                                    match val == 0 {
+                                                                        true => {
+                                                                            r_dom.excludes_zero =
+                                                                                true
+                                                                        }
+                                                                        false => {}
+                                                                    }
+                                                                    match r_dom.min_val == val {
+                                                                        true => match val
+                                                                            .checked_add(1)
+                                                                        {
+                                                                            Some(b) => {
+                                                                                r_dom.min_val = b
+                                                                            }
+                                                                            None => return false,
+                                                                        },
+                                                                        false => {}
+                                                                    }
+                                                                    match r_dom.max_val == val {
+                                                                        true => match val
+                                                                            .checked_sub(1)
+                                                                        {
+                                                                            Some(b) => {
+                                                                                r_dom.max_val = b
+                                                                            }
+                                                                            None => return false,
+                                                                        },
+                                                                        false => {}
+                                                                    }
+                                                                }
+                                                                None => {}
+                                                            }
+                                                        }
+                                                        false => {}
+                                                    }
+                                                }
+                                            }
+
+                                            l_dom = Self::normalize_domain(l_dom);
+                                            r_dom = Self::normalize_domain(r_dom);
+                                            self.domains[l_slot] = Some(l_dom);
+                                            self.domains[r_slot] = Some(r_dom);
+
+                                            match l_dom.is_contradictory()
+                                                || r_dom.is_contradictory()
+                                            {
+                                                true => return false,
+                                                false => {}
+                                            }
+                                            match l_dom != prev_l || r_dom != prev_r {
+                                                true => changed = true,
+                                                false => {}
+                                            }
+                                        }
+                                        _ => {}
+                                    },
+                                },
+                                _ => {}
+                            }
                         }
-                    }
+                    },
                     None => {}
                 }
                 c_idx += 1;
@@ -247,7 +500,175 @@ impl DeterministicSmtProver {
                 true => {}
             }
         }
-        true
+        self.bellman_ford_check_and_witness().0
+    }
+
+    fn relax_diff_edge(
+        dist: &mut [i128; MAX_SMT_VARS + 1],
+        from: usize,
+        to: usize,
+        weight: i128,
+    ) -> bool {
+        match dist[from].checked_add(weight) {
+            Some(cand) => match cand < dist[to] {
+                true => {
+                    dist[to] = cand;
+                    true
+                }
+                false => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn bellman_ford_check_and_witness(&self) -> (bool, Option<[i128; MAX_SMT_VARS]>) {
+        let zero_node = MAX_SMT_VARS;
+        let vertex_count = self.domain_count + 1;
+        let mut dist = [0i128; MAX_SMT_VARS + 1];
+
+        let mut pass = 0usize;
+        while pass < vertex_count {
+            let mut relaxed = false;
+
+            let mut d_idx = 0usize;
+            while d_idx < self.domain_count {
+                match self.domains[d_idx] {
+                    Some(dom) => {
+                        match dom.is_contradictory() {
+                            true => return (false, None),
+                            false => {}
+                        }
+                        match Self::relax_diff_edge(&mut dist, zero_node, d_idx, dom.max_val) {
+                            true => relaxed = true,
+                            false => {}
+                        }
+                        match dom.min_val.checked_neg() {
+                            Some(neg_min) => {
+                                match Self::relax_diff_edge(&mut dist, d_idx, zero_node, neg_min) {
+                                    true => relaxed = true,
+                                    false => {}
+                                }
+                            }
+                            None => return (false, None),
+                        }
+                    }
+                    None => return (false, None),
+                }
+                d_idx += 1;
+            }
+
+            let mut c_idx = 0usize;
+            while c_idx < self.constraint_count {
+                match self.constraints[c_idx] {
+                    Some(c) => match self.lookup_var_index(c.lhs_var_hash) {
+                        Some(l_idx) => {
+                            let r_opt = match c.rhs_var_hash {
+                                Some(rh) => self.lookup_var_index(rh),
+                                None => Some(zero_node),
+                            };
+                            match r_opt {
+                                Some(r_idx) => {
+                                    let k = c.rhs_constant;
+                                    match c.op {
+                                        SmtRelationOp::LessOrEqual => {
+                                            match Self::relax_diff_edge(&mut dist, r_idx, l_idx, k)
+                                            {
+                                                true => relaxed = true,
+                                                false => {}
+                                            }
+                                        }
+                                        SmtRelationOp::LessThan => match k.checked_sub(1) {
+                                            Some(w) => {
+                                                match Self::relax_diff_edge(
+                                                    &mut dist, r_idx, l_idx, w,
+                                                ) {
+                                                    true => relaxed = true,
+                                                    false => {}
+                                                }
+                                            }
+                                            None => return (false, None),
+                                        },
+                                        SmtRelationOp::GreaterOrEqual => match k.checked_neg() {
+                                            Some(w) => {
+                                                match Self::relax_diff_edge(
+                                                    &mut dist, l_idx, r_idx, w,
+                                                ) {
+                                                    true => relaxed = true,
+                                                    false => {}
+                                                }
+                                            }
+                                            None => return (false, None),
+                                        },
+                                        SmtRelationOp::GreaterThan => {
+                                            match k.checked_add(1).and_then(|v| v.checked_neg()) {
+                                                Some(w) => {
+                                                    match Self::relax_diff_edge(
+                                                        &mut dist, l_idx, r_idx, w,
+                                                    ) {
+                                                        true => relaxed = true,
+                                                        false => {}
+                                                    }
+                                                }
+                                                None => return (false, None),
+                                            }
+                                        }
+                                        SmtRelationOp::Equal => {
+                                            match Self::relax_diff_edge(&mut dist, r_idx, l_idx, k)
+                                            {
+                                                true => relaxed = true,
+                                                false => {}
+                                            }
+                                            match k.checked_neg() {
+                                                Some(w) => {
+                                                    match Self::relax_diff_edge(
+                                                        &mut dist, l_idx, r_idx, w,
+                                                    ) {
+                                                        true => relaxed = true,
+                                                        false => {}
+                                                    }
+                                                }
+                                                None => return (false, None),
+                                            }
+                                        }
+                                        SmtRelationOp::NotEqual => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+                c_idx += 1;
+            }
+
+            match (relaxed, pass + 1 == vertex_count) {
+                (true, true) => return (false, None),
+                (false, _) => break,
+                (true, false) => {}
+            }
+            pass += 1;
+        }
+
+        let mut witness = [0i128; MAX_SMT_VARS];
+        let mut ok = true;
+        let mut i = 0usize;
+        while i < self.domain_count {
+            match dist[i].checked_sub(dist[zero_node]) {
+                Some(val) => witness[i] = val,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+            i += 1;
+        }
+
+        match ok && self.verify_witness(&witness) {
+            true => (true, Some(witness)),
+            false => (true, None),
+        }
     }
 
     pub fn lookup_domain(&self, var_hash: u32) -> Option<SmtDomainInterval> {
@@ -265,8 +686,291 @@ impl DeterministicSmtProver {
         None
     }
 
-    fn lookup_domain_min(&self, var_hash: u32) -> Option<i128> {
-        self.lookup_domain(var_hash).map(|d| d.min_val)
+    fn clamp_to_domain(val: i128, dom: SmtDomainInterval) -> i128 {
+        let clamped = match val < dom.min_val {
+            true => dom.min_val,
+            false => match val > dom.max_val {
+                true => dom.max_val,
+                false => val,
+            },
+        };
+        match dom.excludes_zero && clamped == 0 {
+            true => match dom.max_val >= 1 {
+                true => 1,
+                false => dom.min_val,
+            },
+            false => clamped,
+        }
+    }
+
+    pub fn verify_witness(&self, witness: &[i128; MAX_SMT_VARS]) -> bool {
+        let upper = i128::MAX / 2;
+        let mut d_idx = 0usize;
+        while d_idx < self.domain_count {
+            match self.domains[d_idx] {
+                Some(dom) => {
+                    let w = witness[d_idx];
+                    let in_bounds = w >= 0
+                        && w <= upper
+                        && w >= dom.min_val
+                        && w <= dom.max_val
+                        && !(dom.excludes_zero && w == 0);
+                    match in_bounds {
+                        false => return false,
+                        true => {}
+                    }
+                }
+                None => return false,
+            }
+            d_idx += 1;
+        }
+
+        let mut c_idx = 0usize;
+        while c_idx < self.constraint_count {
+            match self.constraints[c_idx] {
+                Some(c) => {
+                    let l_idx = match self.lookup_var_index(c.lhs_var_hash) {
+                        Some(i) => i,
+                        None => return false,
+                    };
+                    let lhs_val = witness[l_idx];
+                    let rhs_val = match c.rhs_var_hash {
+                        Some(rhs_h) => match self.lookup_var_index(rhs_h) {
+                            Some(r_idx) => match witness[r_idx].checked_add(c.rhs_constant) {
+                                Some(v) => v,
+                                None => return false,
+                            },
+                            None => return false,
+                        },
+                        None => c.rhs_constant,
+                    };
+                    let ok = match c.op {
+                        SmtRelationOp::GreaterThan => lhs_val > rhs_val,
+                        SmtRelationOp::GreaterOrEqual => lhs_val >= rhs_val,
+                        SmtRelationOp::LessThan => lhs_val < rhs_val,
+                        SmtRelationOp::LessOrEqual => lhs_val <= rhs_val,
+                        SmtRelationOp::Equal => lhs_val == rhs_val,
+                        SmtRelationOp::NotEqual => lhs_val != rhs_val,
+                    };
+                    match ok {
+                        false => return false,
+                        true => {}
+                    }
+                }
+                None => {}
+            }
+            c_idx += 1;
+        }
+        true
+    }
+
+    pub fn find_verified_witness(&self) -> Option<[i128; MAX_SMT_VARS]> {
+        let (consistent, bf_witness) = self.bellman_ford_check_and_witness();
+        match consistent {
+            false => return None,
+            true => {}
+        }
+        match bf_witness {
+            Some(w) => return Some(w),
+            None => {}
+        }
+
+        let mut witness = [0i128; MAX_SMT_VARS];
+        let mut d_idx = 0usize;
+        while d_idx < self.domain_count {
+            let dom = self.domains[d_idx]?;
+            match dom.is_contradictory() {
+                true => return None,
+                false => {}
+            }
+            witness[d_idx] = Self::clamp_to_domain(dom.min_val, dom);
+            d_idx += 1;
+        }
+
+        let mut pass = 0usize;
+        while pass < MAX_SMT_PROPAGATION_STEPS {
+            pass += 1;
+            match self.verify_witness(&witness) {
+                true => return Some(witness),
+                false => {}
+            }
+
+            let mut moved = false;
+            let mut c_idx = 0usize;
+            while c_idx < self.constraint_count {
+                match self.constraints[c_idx] {
+                    Some(c) => {
+                        let l_idx = self.lookup_var_index(c.lhs_var_hash)?;
+                        let l_dom = self.domains[l_idx]?;
+                        let r_info = match c.rhs_var_hash {
+                            Some(rhs_h) => {
+                                let r_idx = self.lookup_var_index(rhs_h)?;
+                                let r_dom = self.domains[r_idx]?;
+                                Some((r_idx, r_dom))
+                            }
+                            None => None,
+                        };
+
+                        let lhs_val = witness[l_idx];
+                        let rhs_val = match r_info {
+                            Some((r_idx, _)) => witness[r_idx].checked_add(c.rhs_constant)?,
+                            None => c.rhs_constant,
+                        };
+
+                        match c.op {
+                            SmtRelationOp::GreaterThan => match lhs_val <= rhs_val {
+                                true => match rhs_val.checked_add(1) {
+                                    Some(target) => {
+                                        let next = Self::clamp_to_domain(target, l_dom);
+                                        match next != witness[l_idx] {
+                                            true => {
+                                                witness[l_idx] = next;
+                                                moved = true;
+                                            }
+                                            false => {}
+                                        }
+                                    }
+                                    None => {}
+                                },
+                                false => {}
+                            },
+                            SmtRelationOp::GreaterOrEqual => match lhs_val < rhs_val {
+                                true => {
+                                    let next = Self::clamp_to_domain(rhs_val, l_dom);
+                                    match next != witness[l_idx] {
+                                        true => {
+                                            witness[l_idx] = next;
+                                            moved = true;
+                                        }
+                                        false => {}
+                                    }
+                                }
+                                false => {}
+                            },
+                            SmtRelationOp::LessThan => match lhs_val >= rhs_val {
+                                true => match r_info {
+                                    Some((r_idx, r_dom)) => match lhs_val
+                                        .checked_sub(c.rhs_constant)
+                                        .and_then(|v| v.checked_add(1))
+                                    {
+                                        Some(target) => {
+                                            let next = Self::clamp_to_domain(target, r_dom);
+                                            match next != witness[r_idx] {
+                                                true => {
+                                                    witness[r_idx] = next;
+                                                    moved = true;
+                                                }
+                                                false => {}
+                                            }
+                                        }
+                                        None => {}
+                                    },
+                                    None => {}
+                                },
+                                false => {}
+                            },
+                            SmtRelationOp::LessOrEqual => match lhs_val > rhs_val {
+                                true => match r_info {
+                                    Some((r_idx, r_dom)) => {
+                                        match lhs_val.checked_sub(c.rhs_constant) {
+                                            Some(target) => {
+                                                let next = Self::clamp_to_domain(target, r_dom);
+                                                match next != witness[r_idx] {
+                                                    true => {
+                                                        witness[r_idx] = next;
+                                                        moved = true;
+                                                    }
+                                                    false => {}
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                    None => {}
+                                },
+                                false => {}
+                            },
+                            SmtRelationOp::Equal => match lhs_val < rhs_val {
+                                true => {
+                                    let next = Self::clamp_to_domain(rhs_val, l_dom);
+                                    match next != witness[l_idx] {
+                                        true => {
+                                            witness[l_idx] = next;
+                                            moved = true;
+                                        }
+                                        false => {}
+                                    }
+                                }
+                                false => match lhs_val > rhs_val {
+                                    true => match r_info {
+                                        Some((r_idx, r_dom)) => {
+                                            match lhs_val.checked_sub(c.rhs_constant) {
+                                                Some(target) => {
+                                                    let next = Self::clamp_to_domain(target, r_dom);
+                                                    match next != witness[r_idx] {
+                                                        true => {
+                                                            witness[r_idx] = next;
+                                                            moved = true;
+                                                        }
+                                                        false => {}
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    },
+                                    false => {}
+                                },
+                            },
+                            SmtRelationOp::NotEqual => match lhs_val == rhs_val {
+                                true => {
+                                    let cand_up = lhs_val
+                                        .checked_add(1)
+                                        .map(|v| Self::clamp_to_domain(v, l_dom))
+                                        .unwrap_or(lhs_val);
+                                    match cand_up != lhs_val {
+                                        true => {
+                                            witness[l_idx] = cand_up;
+                                            moved = true;
+                                        }
+                                        false => match r_info {
+                                            Some((r_idx, r_dom)) => {
+                                                let r_up = witness[r_idx]
+                                                    .checked_add(1)
+                                                    .map(|v| Self::clamp_to_domain(v, r_dom))
+                                                    .unwrap_or(witness[r_idx]);
+                                                match r_up != witness[r_idx] {
+                                                    true => {
+                                                        witness[r_idx] = r_up;
+                                                        moved = true;
+                                                    }
+                                                    false => {}
+                                                }
+                                            }
+                                            None => {}
+                                        },
+                                    }
+                                }
+                                false => {}
+                            },
+                        }
+                    }
+                    None => {}
+                }
+                c_idx += 1;
+            }
+
+            match moved {
+                false => break,
+                true => {}
+            }
+        }
+
+        match self.verify_witness(&witness) {
+            true => Some(witness),
+            false => None,
+        }
     }
 
     pub fn check_zero_division_satisfiable(&mut self, denom_var_hash: u32) -> SmtSatResult {
