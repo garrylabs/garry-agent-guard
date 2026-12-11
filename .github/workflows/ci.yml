@@ -18,6 +18,12 @@ jobs:
       - name: Check Rust components
         run: rustup component add rustfmt clippy
 
+      - name: Verify zero external dependencies
+        shell: bash
+        run: |
+          cargo tree --depth 1
+          test "$(cargo tree --depth 1 | wc -l)" -eq 1
+
       - name: Format & Clippy
         run: |
           cargo fmt --all -- --check
@@ -28,10 +34,49 @@ jobs:
           cargo test --verbose
           cargo build --release
 
-      - name: Run Python C-ABI demo (Unix)
+      - name: Compile & run C11 ABI smoke test (Unix)
         if: runner.os != 'Windows'
-        run: python3 examples/drawing_guard_demo.py
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude examples/c_smoke.c \
+            -Ltarget/release -lgarry_drawing_guard -Wl,-rpath,target/release \
+            -o target/c_smoke
+          ./target/c_smoke
 
-      - name: Run Python C-ABI demo (Windows)
+      - name: Run Python C-ABI demos (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          python3 examples/drawing_guard_demo.py
+          python3 examples/fin_settlement_swarm_demo.py
+          python3 examples/ind_ai_guard_demo.py
+          python3 benches/ctypes_latency.py 500
+
+      - name: Run Python C-ABI demos (Windows)
         if: runner.os == 'Windows'
-        run: python examples/drawing_guard_demo.py
+        run: |
+          python examples/drawing_guard_demo.py
+          python examples/fin_settlement_swarm_demo.py
+          python examples/ind_ai_guard_demo.py
+          python benches/ctypes_latency.py 500
+
+  formal-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Z3 & Lean 4 (elan)
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build release & emit proof artifacts
+        run: |
+          cargo build --release
+          python3 examples/drawing_guard_demo.py
+          python3 examples/fin_settlement_swarm_demo.py
+          python3 examples/ind_ai_guard_demo.py
+
+      - name: Verify Tier I Lean 4 module
+        run: |
+          lean -DwarningAsError=true formal_proofs/GarryAgentGuardTier1.lean
+          ! grep -rnE '^[^-]*\b(sorry|sorryAx|admit)\b|^\s*(private\s+)?axiom\b' formal_proofs/
