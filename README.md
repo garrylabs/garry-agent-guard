@@ -1,33 +1,42 @@
 # garry-agent-guard
 
-Deterministic, fail-closed verification kernel in pure Rust, exposed over C-ABI (`cdylib`) for Python/Go/C++ runners.
+Deterministic and fail-closed verification engine implemented in Rust. Exports functionality via C-ABI (`cdylib`) for external (Python, Go, C++, etc.) programs to call.
 
-Sits downstream of LLM/VLM extraction or control planners. The kernel evaluates exact 128-bit integer constraints, routes caller-supplied rules through an L2/L1 axiom pipeline, checks proposed patches for residual counterexamples, and exports CRC-32 sealed checkpoints alongside standalone SMT-LIB2 and Lean 4 proofs.
+Downstream of LLM/VLM and/or control planning engines. Processes precise 128-bit integer constraints; applies user-provided rules through an L2/L1 axioms processing pipeline; analyses candidate patch updates to check for any remaining invalid cases; and produces a CRC-32 checksummed checkpoint, along with separate SMT-LIB2 and Lean 4 proof files.
 
-## Core properties
+## Key features
 
-- Zero external crates (`Cargo.toml` has no dependencies), zero `if`/`else` branches in `src/*.rs`, and `#![deny(unsafe_code)]` (`#[allow(unsafe_code)]` is scoped only to `#[no_mangle]` C-ABI exports).
-- Stack-bounded verification state: 16-slot L1 working memory (`BoundedStorage`), 256-slot L2 rule hypergraph (`AxiomHyperGraphL2`) with vitality decay, FNV-1a + 64-bit bitmask funnel (`AcceptDenyFunnel`), and 4-slot sliding pipeline (`SlidingAxiomPipeline`).
-- Exact 128-bit interval propagation paired with Bellman-Ford negative-cycle checking in `DeterministicSmtProver` (`QF_LIA` difference and bound constraints).
-- Per-verdict SMT-LIB2 (`QF_LIA`) and Lean 4 core (`omega`, zero Mathlib, `#print axioms`) proof export. Pre-SMT rejections (`MISSING_EVIDENCE`, `INVALID_NUMERIC`, `FUNNEL_DENIED`) emit no proof file instead of vacuous `0 = 1` certificates.
-- Every verdict seals a fixed 7,865-byte `GARRYMTH` v3 checkpoint with IEEE 802.3 CRC-32.
+- No external libraries (`Cargo.toml` does not list any), `#![deny(unsafe_code)]` crate-wide, and no `if`/`else` statements in `src/*.rs`. Note that `#[allow(unsafe_code)]` applies only to functions exported via the C-ABI (marked with `#[no_mangle]`).
+- Stack-constrained verification components comprise: 16-cell L1 storage (`BoundedStorage`); 256-cell L2 rule hypergraph (`AxiomHyperGraphL2`) with rule age (vitality) management; FNV-1a plus 64-bit bitmask accept/reject filter (`AcceptDenyFunnel`); and 4-cell moving window (`SlidingAxiomPipeline`).
+- Precise 128-bit interval arithmetic with Bellman-Ford negative-cycle detection (`DeterministicSmtProver`) for analysing `QF_LIA` difference and bound constraints.
+- Per-result SMT-LIB2 (`QF_LIA`) and Lean 4 core (`omega` — without Mathlib, checked with `#print axioms`) proofs are produced. Prior-to-SMT checks (`MISSING_EVIDENCE`, `INVALID_NUMERIC`, and `FUNNEL_DENIED`) do not produce any proof file (rather than producing vacuous `0 = 1` proof files).
+- Each result generates a fixed-size (7,865 bytes) `GARRYMTH` version 3 checkpoint which is sealed with an IEEE 802.3 CRC-32 checksum.
 
-## C-ABI entry points
+## C-ABI functions
 
-- Reference drawing wrappers: `garry_verify_taper_ratio[_with_proof]`, `garry_verify_min_threshold[_with_proof]`
-- Arbitrary linear constraint system: `garry_verify_custom_system[_with_proof]` (`GarryCustomSystemSpec`, 784 B)
-- Swarm-filtered L2 axiom system: `garry_verify_swarm_system[_with_proof]` (`GarrySwarmVerifySpec`, 992 B)
-- Patch deadlock verifier (liveness + forbidden-state unreachability): `garry_verify_patch_deadlock[_with_proof]` (`GarryPatchDeadlockSpec`, 792 B)
+All 7 C-ABI structures (marked with `#[repr(C)]`) and their compile-time `sizeof` checks are declared in `include/garry_agent_guard.h`. Functions take and return structure instances by value (no raw pointers):
 
-## Scope and trust boundary
+- Reference validation functions: `garry_verify_taper_ratio[_with_proof]`, `garry_verify_min_threshold[_with_proof]`
+- General linear constraint definitions: `garry_verify_custom_system[_with_proof]` (`GarryCustomSystemSpec` — 784 bytes)
+- Swarm-filtered L2 axioms: `garry_verify_swarm_system[_with_proof]` (`GarrySwarmVerifySpec` — 992 bytes)
+- Patch deadlock analysis (ensuring liveness and non-reachability of prohibited states): `garry_verify_patch_deadlock[_with_proof]` (`GarryPatchDeadlockSpec` — 792 bytes)
 
-- **Tier I (verified in kernel and Lean 4):** `formal_proofs/GarryAgentGuardTier1.lean` proves 17 theorems in Lean 4 core (`0 sorryAx`, `0` custom axioms) covering interval contradiction soundness, zero-divisor exclusion, exact cross-multiplied nanometer bounds, Bellman-Ford negative-cycle unsatisfiability, FSM terminal immutability, 5-gate fail-closed logic, swarm funnel enforcement, and mutual disjointness of `PatchSealed` / `PatchBypassed` / `PatchVacuous`.
-- **Tier II (host boundary):** Input extraction fidelity prior to the C-ABI boundary, host OS/hardware integrity, and binary integrity are isolated explicitly as premises in `Tier2HostBoundary` (with non-vacuity witness `tier2_host_boundary_nonvacuous`).
-- **Solver domain:** The stack prover handles linear integer difference and bound systems (`v_i op v_j + c`, `v_i op c`) over `[0, i128::MAX / 2]`. Non-linear polynomial invariants require domain-specific linearization or dedicated Tier-I modules.
+## Boundaries and trust
 
-## Build and run
+- **Tier I (verified both within the kernel and Lean 4):** `formal_proofs/GarryAgentGuardTier1.lean` contains 17 Lean 4 core (`0 sorryAx`, `0` user-defined axioms) proofs demonstrating correctness of features including interval inconsistency detection; prevention of division by zero; precise cross-multiplied nanometre-level constraints; Bellman-Ford negative-cycle unsatisfiability; terminal state immutability for FSMs; 5-gate fail-closed logic; enforcement of swarm accept/reject rules; and pairwise disjointness between `PatchSealed`, `PatchBypassed`, and `PatchVacuous`.
+- **Tier II (host side):** Pre-C-ABI data extraction, host (OS and hardware) integrity, and binary authenticity are treated as externally-provided assumptions in `Tier2HostBoundary` (with non-vacuity witness `tier2_host_boundary_nonvacuous`).
+- **Problem solving:** The stack-based verification engine processes linear integer constraints of the form `v_i op v_j + c` and `v_i op c` (where `op` is one of `>`, `>=`, `<`, `<=`, `=`, `!=`) within the range `[0, i128::MAX / 2]`. Non-linear polynomial properties must be linearised (or handled using specialised Tier I components) for analysis.
 
-Requires Rust (`cargo`) and Python 3 (stdlib `ctypes` only). Optional `z3` and `lean` on `PATH` enable independent proof checking inside the example scripts.
+See `SECURITY.md` for details on boundaries defining the trust model, and for guidance on reporting security issues.
+
+## Build and execute
+
+Needs Rust (`cargo`) and Python 3 (only uses stdlib `ctypes`). Optionally, `z3` and `lean` may also be placed on `PATH` to allow standalone post-execution verification of generated proofs (within the example code).
+
+```bash
+git clone [https://github.com/garrylabs/garry-agent-guard.git](https://github.com/garrylabs/garry-agent-guard.git)
+cd garry-agent-guard
+```
 
 Linux / macOS:
 
@@ -38,6 +47,16 @@ cargo build --release
 python3 examples/drawing_guard_demo.py
 python3 examples/fin_settlement_swarm_demo.py
 python3 examples/ind_ai_guard_demo.py
+python3 benches/ctypes_latency.py 2000
+```
+
+Run C11 ABI test (Linux / macOS — after building with `cargo build --release`):
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror -Iinclude examples/c_smoke.c \
+  -Ltarget/release -lgarry_drawing_guard -Wl,-rpath,target/release \
+  -o target/c_smoke
+./target/c_smoke
 ```
 
 Windows (PowerShell):
@@ -49,18 +68,19 @@ cargo build --release
 python examples/drawing_guard_demo.py
 python examples/fin_settlement_swarm_demo.py
 python examples/ind_ai_guard_demo.py
+python benches/ctypes_latency.py 2000
 ```
 
-Docker (Linux container, no local Rust/Python needed):
+Docker (Linux-based container — no requirement for locally installed Rust and Python):
 
 ```bash
 docker build -t garry-drawing-guard .
 docker run --rm garry-drawing-guard
 ```
 
-## Manual verification (without Python scripts)
+## Manual checks (without using Python)
 
-All proofs and static invariants can be audited directly with standard CLI tools:
+All proofs and static properties can be checked using common command-line utilities:
 
 ```bash
 # 1. Verify zero external crates
@@ -70,6 +90,7 @@ cargo tree --depth 1
 lean -DwarningAsError=true formal_proofs/GarryAgentGuardTier1.lean
 
 # 3. Verify any emitted SMT-LIB2 / Lean 4 certificate directly
+#    (after running examples/drawing_guard_demo.py to populate garry_workspace/proofs/)
 z3 garry_workspace/proofs/taper_pass_compliant.smt2
 lean -DwarningAsError=true garry_workspace/proofs/taper_pass_compliant.lean
 
@@ -77,9 +98,9 @@ lean -DwarningAsError=true garry_workspace/proofs/taper_pass_compliant.lean
 grep -rnE '^\s*(private\s+)?axiom\b|\b(sorry|sorryAx|admit)\b' formal_proofs/ garry_workspace/proofs/
 ```
 
-## Example output
+## Example results
 
-Measured on Windows x86_64 (`cargo build --release`, `z3` + `lean` on `PATH`):
+Windows x86_64 platform (after `cargo build --release`, with `z3` and `lean` on `PATH`):
 
 ```text
 [FAIL_CLOSED] hull_bilge_taper (below 1:3 boundary)
@@ -110,18 +131,23 @@ Measured on Windows x86_64 (`cargo build --release`, `z3` + `lean` on `PATH`):
 benchmark (1000 calls via Python ctypes): ~39 us/verdict
 ```
 
-## Layout
+## Structure
 
-- `src/lib.rs` - deterministic FSM, L1 `BoundedStorage`, `DeterministicSmtProver` (interval + Bellman-Ford), 7,865-byte checkpoint serializer
-- `src/hypergraph.rs` - 256-slot L2 rule hypergraph, vitality decay, and L1 promotion
-- `src/ephemeral.rs` - FNV-1a fast-gate funnel, 4-slot sliding pipeline, JSONL rule persistence
-- `src/proof.rs` - stack-bounded SMT-LIB2 (`QF_LIA`) and Lean 4 proof emitter
-- `src/ffi.rs` - C-ABI entry points (`taper_ratio`, `min_threshold`, `custom_system`, `swarm_system`, `patch_deadlock`)
-- `src/plan.rs`, `src/metering.rs`, `src/crc.rs`, `src/prng.rs` - stack DAG, step metering, CRC-32, PRNG
-- `formal_proofs/GarryAgentGuardTier1.lean` - standalone Lean 4 core Tier I invariants and Tier II host boundary
-- `examples/drawing_guard_demo.py` - drawing rules, custom systems, patch deadlock, tamper audit, and SHA-256 manifest
-- `examples/fin_settlement_swarm_demo.py` - MOD::FIN swarmed settlement rules and escrow patch deadlock
-- `examples/ind_ai_guard_demo.py` - MOD::IND + MOD::AI actuator envelope, AI budget guardrail, and controller patch deadlock
+- `src/lib.rs` - Deterministic finite state machine; `BoundedStorage` (L1); `DeterministicSmtProver` (interval arithmetic and Bellman-Ford); and `GARRYMTH` v3 checkpoint writer.
+- `src/hypergraph.rs` - L2 hypergraph of 256 cells (rules) with rule age (vitality) management; promotes rules to L1.
+- `src/ephemeral.rs` - Accept/reject filter (based on FNV-1a hash function), 4-cell sliding window, and JSONL format rules storage.
+- `src/proof.rs` - Stack-constrained generator of SMT-LIB2 (`QF_LIA`) and Lean 4 proofs.
+- `src/ffi.rs` - C-ABI functions (`taper_ratio`, `min_threshold`, `custom_system`, `swarm_system`, `patch_deadlock`).
+- `src/plan.rs`, `src/metering.rs`, `src/crc.rs`, `src/prng.rs` - Stack-based plan, step counting, CRC-32 checksum, and pseudo-random number generator.
+- `include/garry_agent_guard.h` - C11 interface definition with compile-time `sizeof` checks performed on structures.
+- `tests/adversarial_ffi.rs` - Tests for C-ABI structure layout, pre-SMT and C-ABI boundary checks, CRC-32 bit-flip check, and deterministic random testing.
+- `benches/ctypes_latency.py` - Python script for repeatable measurement of `ctypes` latency (`mean`, `p50`, `p95`, `p99` values).
+- `formal_proofs/GarryAgentGuardTier1.lean` - Separate Lean 4 core file containing Tier I (verified within kernel and Lean 4) properties and Tier II (host-side) boundary definition.
+- `examples/c_smoke.c` - Standalone C11 interface test.
+- `examples/drawing_guard_demo.py` - Drawing rule definitions, custom system, patch deadlock, tamper checking, and SHA-256 manifest generation.
+- `examples/fin_settlement_swarm_demo.py` - `MOD::FIN` swarming settlement rules and escrow patch deadlock analysis.
+- `examples/ind_ai_guard_demo.py` - `MOD::IND` and `MOD::AI` actuator envelope, AI expenditure control, and controller patch deadlock analysis.
+- `SECURITY.md` - Details of Tier I and Tier II boundaries, and guidance on submitting security issue reports.
 
 ## License
 
