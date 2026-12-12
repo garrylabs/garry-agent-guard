@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Zero-Dependency, Stack-Bounded Deterministic C-ABI Guard for Engineering AI Agents"
 license = "MIT"
+repository = "https://github.com/garrylabs/garry-agent-guard"
+readme = "README.md"
 
 [lib]
 name = "garry_drawing_guard"
@@ -12,6 +14,12 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 
 [workspace]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
 
 [lints.clippy]
 single_match = "allow"
