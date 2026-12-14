@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes and soundness patches are provided for the latest `0.1.x` release on `main`. As the crate is pre-1.0, C-ABI signatures may evolve between minor releases and are documented in release notes.
+Security fixes and soundness patches are provided for the latest `0.2.x` release on `main`. As the crate is pre-1.0, C-ABI signatures may evolve between minor releases and are documented in release notes.
 
 | Version | Supported |
 | ------- | --------- |
-| `0.1.x` | Yes       |
-| `< 0.1` | No        |
+| `0.2.x` | Yes       |
+| `< 0.2` | No        |
 
 ## Trust Boundary
 
